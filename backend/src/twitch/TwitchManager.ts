@@ -328,12 +328,14 @@ export class TwitchManager {
     // Exactly one terminal spam decision per analyzed message.
     const isSpam = analysis.score >= threshold;
     const willAutomod = isSpam && analysis.score >= autoMuteThreshold && !analysis.whitelistedFlood
-      && !analysis.blocklisted && cachedSettings.autoMode && state.autoMod !== false && !roleIgnored;
+      && !analysis.blocklisted && !analysis.slowRepeat
+      && cachedSettings.autoMode && state.autoMod !== false && !roleIgnored;
     recordSpamDecision(
       blocklistHit ? 'blocklist'
       : analysis.blocklisted ? 'role_ignored'        // blocklist hit on the exempt broadcaster
       : isSpam && roleIgnored ? 'role_ignored'
       : analysis.whitelistedFlood ? 'whitelist_suppressed'
+      : analysis.slowRepeat && analysis.score >= autoMuteThreshold ? 'queued'
       : willAutomod ? 'automod'
       : isSpam ? 'queued'
       : 'clean'
@@ -366,10 +368,11 @@ export class TwitchManager {
         });
       }
 
-      // Whitelisted-emote floods and blocklist hits go to the queue but are
-      // never auto-muted — hype-moment emote triples are common legit behavior,
-      // and blocklist matches are left for a human to confirm.
-      if (analysis.score >= autoMuteThreshold && !analysis.whitelistedFlood && !analysis.blocklisted) {
+      // Whitelisted-emote floods, blocklist hits and slow repeats go to the
+      // queue but are never auto-muted — hype-moment emote triples are common
+      // legit behavior, blocklist matches and "the same question once a
+      // minute" are left for a human to confirm.
+      if (analysis.score >= autoMuteThreshold && !analysis.whitelistedFlood && !analysis.blocklisted && !analysis.slowRepeat) {
         if (cachedSettings.autoMode && state.autoMod !== false) {
           await this.muteUser(channelName, username, cachedSettings.defaultMuteDuration, 'AUTO');
         }

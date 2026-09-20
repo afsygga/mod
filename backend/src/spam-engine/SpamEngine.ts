@@ -12,6 +12,12 @@ export interface SpamAnalysis {
    * принимает человек. Перекрывает вайтлист и triggerAfterN.
    */
   blocklisted?: boolean;
+  /**
+   * Сработало правило медленных повторов (4a) и именно оно подняло score до
+   * порога — без него автомута не было бы. Такое идёт в очередь, но НЕ мутится
+   * автоматически: решает человек.
+   */
+  slowRepeat?: boolean;
 }
 
 /**
@@ -600,12 +606,14 @@ export class SpamEngine {
       return shared >= 3 && minWords > 0 && shared >= minWords * 0.6;
     });
     const slowRepeats = slowMatches.length;
+    let slowBonus = 0;
     if (slowRepeats >= 2) {
       const spanMs = now - slowMatches[0].ts;
       const spanMin = Math.max(1, Math.round(spanMs / 60_000));
-      score += slowRepeats >= 3 ? 65 : 50;
+      slowBonus = slowRepeats >= 3 ? 65 : 50;
       // три и больше за пару минут — уже не «переспросил», а долбёжка
-      if (spanMs <= 3 * 60_000) score += 10;
+      if (spanMs <= 3 * 60_000) slowBonus += 10;
+      score += slowBonus;
       reasons.push(`repeat x${slowRepeats + 1} in ${spanMin}m`);
     }
 
@@ -767,7 +775,11 @@ export class SpamEngine {
       uniqueReasons.push(suspicion.label);
     }
 
-    return { score, reasons: uniqueReasons, similarityPct: simPct, whitelistedFlood, suspicionBonus };
+    // Медленные повторы — только в очередь. Если без их очков сообщение и так
+    // дотягивало до автомута (быстрый флуд), поведение не меняется.
+    const slowRepeat = slowBonus > 0 && (score - slowBonus) < this.settings.autoMuteThreshold;
+
+    return { score, reasons: uniqueReasons, similarityPct: simPct, whitelistedFlood, suspicionBonus, slowRepeat };
   }
 
   clearUser(username: string): void {
