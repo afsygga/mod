@@ -35,9 +35,19 @@ interface MessageRecord {
   counts: Map<string, number>;
 }
 
+/** Запись длинной памяти: только то, что нужно правилу медленных повторов */
+interface RepeatRecord {
+  text: string;
+  ts: number;
+  norm: string;
+  aggr: string;
+  words: Set<string>;  // значимые слова (без стоп-слов и коротких)
+}
+
 interface UserProfile {
   username: string;
   history: MessageRecord[];
+  repeats: RepeatRecord[];
 }
 
 export interface SpamEngineSettings {
@@ -71,6 +81,12 @@ export interface SpamEngineSettings {
   linkAllowlistDomains: string[];
   /** Включить агрессивную нормализацию для anti-evasion */
   antiEvasion: boolean;
+  /**
+   * Длинная память для МЕДЛЕННЫХ повторов (секунды). Burst-правила живут в
+   * memWindowSeconds; это окно хранит только текст и слова, чтобы поймать
+   * «одно и то же раз в минуту» — третий такой повтор внутри окна даёт очки.
+   */
+  repeatWindowSeconds: number;
 }
 
 export const defaultSettings: SpamEngineSettings = {
@@ -85,6 +101,7 @@ export const defaultSettings: SpamEngineSettings = {
   blocklistPhrases: [],
   linkAllowlistDomains: [],
   antiEvasion: true,
+  repeatWindowSeconds: 300,
 };
 
 function normalize(text: string): string {
@@ -132,6 +149,34 @@ function normalizeAggressive(text: string): string {
   s = s.replace(/[^a-zа-яё0-9\s]/gi, '');
   s = s.replace(/\s+/g, ' ').trim();
   return s;
+}
+
+// Служебные слова, из-за которых любые два вопроса стримеру «совпадают»:
+// правило медленных повторов считает только значимые слова
+const STOP_WORDS = new Set([
+  'и','а','но','или','да','нет','не','ни','же','ли','бы','то','ну','вот','как','так','что','кто',
+  'это','этот','эта','эти','тот','та','те','он','она','оно','они','мы','вы','ты','я','его','её','ее',
+  'их','ему','ей','им','нас','вас','мне','тебе','тебя','меня','себя','свой','твой','мой','наш','ваш',
+  'в','во','на','за','по','из','от','до','для','при','про','под','над','об','о','у','с','со','к','ко',
+  'без','через','между','если','когда','где','куда','зачем','почему','чем','чтобы','тоже','также',
+  'уже','ещё','еще','все','всё','всех','очень','просто','только','даже','вообще','типа','короче',
+  'the','a','an','and','or','but','is','are','was','were','be','to','of','in','on','at','for','with',
+  'you','your','he','she','it','we','they','me','my','this','that','what','who','how','why','when',
+  'do','does','did','not','no','yes','so','just','very','can','will',
+]);
+
+function significantWords(norm: string): Set<string> {
+  const out = new Set<string>();
+  for (const w of norm.split(' ')) {
+    if (w.length >= 3 && !STOP_WORDS.has(w)) out.add(w);
+  }
+  return out;
+}
+
+function sharedWords(a: Set<string>, b: Set<string>): number {
+  let n = 0;
+  for (const w of a) if (b.has(w)) n++;
+  return n;
 }
 
 function tokenize(text: string): string[] {
@@ -289,19 +334,20 @@ export class SpamEngine {
   analyze(username: string, message: string, suspicion?: SuspicionSignal): SpamAnalysis {
     const now = Date.now();
     const memWindowMs = this.settings.memWindowSeconds * 1000;
+    const repeatWindowMs = Math.max(memWindowMs, (this.settings.repeatWindowSeconds || 0) * 1000);
 
     // Profiles are otherwise pruned only when their user speaks again, so a
     // 24/7 process accumulates every chatter ever seen — sweep idle ones out
     if (now - this.lastSweep > 300_000) {
       this.lastSweep = now;
       for (const [name, p] of this.profiles) {
-        const last = p.history[p.history.length - 1];
-        if (!last || now - last.ts >= memWindowMs) this.profiles.delete(name);
+        const last = p.repeats[p.repeats.length - 1] || p.history[p.history.length - 1];
+        if (!last || now - last.ts >= repeatWindowMs) this.profiles.delete(name);
       }
     }
 
     if (!this.profiles.has(username)) {
-      this.profiles.set(username, { username, history: [] });
+      this.profiles.set(username, { username, history: [], repeats: [] });
     }
     const profile = this.profiles.get(username)!;
 
@@ -321,6 +367,19 @@ export class SpamEngine {
     profile.history.push(cur);
     if (profile.history.length > 50) {
       profile.history.splice(0, profile.history.length - 50);
+    }
+
+    // Длинная память для медленных повторов: раз в минуту одно и то же burst-
+    // окно не видит (первое сообщение уже забыто к третьему). Здесь только
+    // текст и слова, окно repeatWindowSeconds, не больше 30 записей.
+    profile.repeats = profile.repeats.filter(m => now - m.ts < repeatWindowMs);
+    const prevRepeats = profile.repeats.slice();
+    profile.repeats.push({
+      text: message, ts: now, norm: msgBasicNorm, aggr: cur.aggr,
+      words: significantWords(this.settings.antiEvasion ? cur.aggr : msgBasicNorm),
+    });
+    if (profile.repeats.length > 30) {
+      profile.repeats.splice(0, profile.repeats.length - 30);
     }
 
     // === BLOCKLIST CHECK ===
@@ -525,6 +584,31 @@ export class SpamEngine {
     if (exactDups >= 2) { score += 50; reasons.push('repeated message'); }
     else if (exactDups >= 1) { score += 30; reasons.push('duplicate detected'); }
 
+    // 4a. МЕДЛЕННЫЕ ПОВТОРЫ — то же сообщение (или с теми же значимыми словами)
+    // раз в минуту в течение repeatWindowSeconds. Похожим считается: совпадение
+    // после нормализации, edit-similarity >= 0.75, или общих значимых слов >= 4
+    // (>= 3, если это большинство слов короткого сообщения). Один повтор — это
+    // «переспросил», очков нет; третий и дальше — спам, и чем быстрее, тем хуже.
+    const curWords = significantWords(normalizedMsg);
+    const slowMatches = prevRepeats.filter(r => {
+      const rn = this.settings.antiEvasion ? r.aggr : r.norm;
+      if (rn && rn === normalizedMsg) return true;
+      if (editRatioFromNorm(r.norm, msgBasicNorm, r.text, message) >= 0.75) return true;
+      const shared = sharedWords(r.words, curWords);
+      const minWords = Math.min(r.words.size, curWords.size);
+      if (shared >= 4) return true;
+      return shared >= 3 && minWords > 0 && shared >= minWords * 0.6;
+    });
+    const slowRepeats = slowMatches.length;
+    if (slowRepeats >= 2) {
+      const spanMs = now - slowMatches[0].ts;
+      const spanMin = Math.max(1, Math.round(spanMs / 60_000));
+      score += slowRepeats >= 3 ? 65 : 50;
+      // три и больше за пару минут — уже не «переспросил», а долбёжка
+      if (spanMs <= 3 * 60_000) score += 10;
+      reasons.push(`repeat x${slowRepeats + 1} in ${spanMin}m`);
+    }
+
     // 4b. EMOJI/SYMBOL FLOOD — detect repeating emoji spam even if not exact
     if (!normalizedMsg && message.trim().length > 0) {
       // Count ALL emoji-only messages from this user regardless of which emoji
@@ -665,9 +749,10 @@ export class SpamEngine {
         if (cosVs(m) >= 0.6) return true;
         return false;
       }).length + 1; // +1 for the current message
+      const repeatTotal = Math.max(repeatCount, slowRepeats + 1);
 
       // Hard flood bypasses the gate entirely
-      if (repeatCount < this.settings.triggerAfterN && !floodNow) {
+      if (repeatTotal < this.settings.triggerAfterN && !floodNow) {
         // Not enough repeats yet — suppress detection
         return { score: 0, reasons: [], similarityPct: simPct };
       }
