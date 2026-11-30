@@ -376,6 +376,69 @@ async function runMigrations() {
     await db.query(`CREATE INDEX IF NOT EXISTS idx_logs_performer_time ON moderation_logs (performed_by, created_at DESC)`);
     await db.query(`CREATE INDEX IF NOT EXISTS idx_logs_channel_time ON moderation_logs (channel_name, created_at)`);
     await db.query(`CREATE INDEX IF NOT EXISTS idx_game_changes_changed ON stream_game_changes (changed_at)`);
+    // ── Twitch identity, стадия A (username → twitch_id, см. utils/twitchIdentity.ts) ──
+    // Канонические пользователи + журнал алиасов. Уникальности на login НЕТ
+    // сознательно: освобождённый ник может перезанять другой человек — тогда
+    // два ID честно знают один login в истории, а разрешение по login в такой
+    // неоднозначности возвращает null (не угадываем).
+    await db.query(`
+      CREATE TABLE IF NOT EXISTS twitch_users (
+        twitch_id VARCHAR(32) PRIMARY KEY,
+        login VARCHAR(64) NOT NULL,
+        display_name VARCHAR(128),
+        first_seen_at TIMESTAMPTZ DEFAULT NOW(),
+        updated_at TIMESTAMPTZ DEFAULT NOW()
+      )
+    `);
+    await db.query(`CREATE INDEX IF NOT EXISTS idx_twitch_users_login ON twitch_users (login)`);
+    await db.query(`
+      CREATE TABLE IF NOT EXISTS twitch_user_aliases (
+        twitch_id VARCHAR(32) NOT NULL,
+        login VARCHAR(64) NOT NULL,
+        first_seen_at TIMESTAMPTZ DEFAULT NOW(),
+        last_seen_at TIMESTAMPTZ DEFAULT NOW(),
+        PRIMARY KEY (twitch_id, login)
+      )
+    `);
+    await db.query(`CREATE INDEX IF NOT EXISTS idx_twitch_aliases_login ON twitch_user_aliases (login)`);
+    // Nullable ID-колонки для dual-write; username-поля остаются как
+    // login-at-event (аудит/отображение), их никто не переписывает.
+    await db.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS twitch_id VARCHAR(32)`);
+    await db.query(`ALTER TABLE messages ADD COLUMN IF NOT EXISTS twitch_user_id VARCHAR(32)`);
+    await db.query(`ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS twitch_user_id VARCHAR(32)`);
+    await db.query(`ALTER TABLE moderation_logs ADD COLUMN IF NOT EXISTS target_twitch_user_id VARCHAR(32)`);
+    await db.query(`ALTER TABLE moderation_logs ADD COLUMN IF NOT EXISTS performed_by_twitch_id VARCHAR(32)`);
+    await db.query(`ALTER TABLE suspicious_users ADD COLUMN IF NOT EXISTS twitch_user_id VARCHAR(32)`);
+    await db.query(`ALTER TABLE twitch_user_meta ADD COLUMN IF NOT EXISTS twitch_id VARCHAR(32)`);
+    await db.query(`CREATE INDEX IF NOT EXISTS idx_logs_target_tid ON moderation_logs (target_twitch_user_id) WHERE target_twitch_user_id IS NOT NULL`);
+    await db.query(`CREATE INDEX IF NOT EXISTS idx_logs_performer_tid ON moderation_logs (performed_by_twitch_id) WHERE performed_by_twitch_id IS NOT NULL`);
+    // One-time seed канонических идентичностей из таблиц, где ID уже лежат
+    // (avatar-кэш twitch_user_meta, broadcaster/follower токены). Детерминированные
+    // локальные соответствия — никакого Helix и никакого угадывания по именам.
+    const { rows: seedFlag } = await db.query("SELECT 1 FROM settings WHERE key='twitch_identity_seed_v1'");
+    if (seedFlag.length === 0) {
+      const seedSql = (src: string) => `
+        INSERT INTO twitch_users (twitch_id, login, display_name)
+        SELECT twitch_id, LOWER(${src === 'twitch_user_meta' ? 'username' : 'twitch_login'}),
+               ${src === 'twitch_user_meta' ? 'display_name' : 'NULL'}
+        FROM ${src}
+        WHERE twitch_id IS NOT NULL AND twitch_id ~ '^[0-9]+$'
+        ON CONFLICT (twitch_id) DO NOTHING`;
+      for (const src of ['twitch_user_meta', 'broadcaster_tokens', 'follower_tokens']) {
+        await db.query(seedSql(src)).catch(() => {});
+        await db.query(`
+          INSERT INTO twitch_user_aliases (twitch_id, login)
+          SELECT twitch_id, LOWER(${src === 'twitch_user_meta' ? 'username' : 'twitch_login'}) FROM ${src}
+          WHERE twitch_id IS NOT NULL AND twitch_id ~ '^[0-9]+$'
+          ON CONFLICT DO NOTHING`).catch(() => {});
+      }
+      await db.query(`
+        UPDATE users SET twitch_id = m.twitch_id FROM twitch_user_meta m
+        WHERE users.twitch_id IS NULL AND m.twitch_id IS NOT NULL AND m.twitch_id ~ '^[0-9]+$'
+          AND LOWER(users.twitch_username) = LOWER(m.username)`).catch(() => {});
+      await db.query("INSERT INTO settings (key, value) VALUES ('twitch_identity_seed_v1','done') ON CONFLICT (key) DO NOTHING");
+      logger.info('Twitch identity seed v1 applied (meta/broadcaster/follower sources)');
+    }
     // Steam → Twitch: привязка канала к Steam-аккаунту стримера.
     // last_game — последнее, что видели в Steam; смена этого значения и есть
     // триггер смены категории (не периодическая простановка, см. steam/SteamSync).

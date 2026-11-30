@@ -1,5 +1,6 @@
 import { db } from '../database/db';
 import { refreshUserToken, refreshBroadcasterToken } from '../twitch/twitchToken';
+import { noteTwitchIdentity } from './twitchIdentity';
 
 /**
  * Fetch a channel's moderator list from Helix ("Get Moderators" needs the
@@ -87,6 +88,7 @@ export async function backfillAvatars(logins: string[]): Promise<Record<string, 
         const d: any = await r.json();
         for (const u of (d.data || [])) {
           out[u.login] = { avatar: u.profile_image_url, display_name: u.display_name };
+          noteTwitchIdentity(String(u.id || ''), u.login, u.display_name);
           await db.query(
             `INSERT INTO twitch_user_meta (username, twitch_id, display_name, profile_image_url, fetched_at)
              VALUES ($1,$2,$3,$4,NOW())

@@ -148,6 +148,8 @@ export interface SuspicionEvent {
   banEvasion: string | null;
   sharedBanChannels: number;
   source: 'message' | 'update';
+  /** Стабильный Twitch ID юзера из EventSub payload (стадия A dual-write). */
+  twitchUserId?: string | null;
 }
 
 /**
@@ -168,16 +170,17 @@ export async function applySuspicionEvent(e: SuspicionEvent): Promise<SuspicionR
     }
     const { rows } = await db.query(
       `INSERT INTO suspicious_users
-         (channel_name, username, low_trust_status, types, ban_evasion, shared_ban_channels, updated_at)
-       VALUES ($1,$2,$3,$4,$5,$6,NOW())
+         (channel_name, username, low_trust_status, types, ban_evasion, shared_ban_channels, updated_at, twitch_user_id)
+       VALUES ($1,$2,$3,$4,$5,$6,NOW(),$7)
        ON CONFLICT (channel_name, username) DO UPDATE SET
          low_trust_status = EXCLUDED.low_trust_status,
          types = EXCLUDED.types,
          ban_evasion = EXCLUDED.ban_evasion,
          shared_ban_channels = EXCLUDED.shared_ban_channels,
-         updated_at = NOW()
+         updated_at = NOW(),
+         twitch_user_id = COALESCE(EXCLUDED.twitch_user_id, suspicious_users.twitch_user_id)
        RETURNING *`,
-      [channel, username, e.lowTrustStatus, e.types, e.banEvasion, e.sharedBanChannels]
+      [channel, username, e.lowTrustStatus, e.types, e.banEvasion, e.sharedBanChannels, e.twitchUserId ?? null]
     );
     if (!rows[0]) return null;
     const rec = rowToRecord(rows[0]);

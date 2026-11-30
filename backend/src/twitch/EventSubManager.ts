@@ -7,6 +7,7 @@ import { refreshUserToken } from './twitchToken';
 import { logModerationAction } from '../utils/modLog';
 import { recordEventsubReconnect, recordEventsubRevocation, jobStart, jobEnd } from '../utils/metrics';
 import { applySuspicionEvent } from '../utils/suspicion';
+import { noteTwitchIdentity, isValidTwitchId } from '../utils/twitchIdentity';
 
 const EVENTSUB_URL = 'wss://eventsub.wss.twitch.tv/ws';
 const WELCOME_TIMEOUT_MS = 15_000;
@@ -592,9 +593,11 @@ export class EventSubManager {
       const ch = (event.broadcaster_user_login || '').toLowerCase();
       const user = (event.user_login || '').toLowerCase();
       if (!ch || !user) return;
+      noteTwitchIdentity(event.user_id, event.user_login, event.user_name);
       const rec = await applySuspicionEvent({
         channel: ch,
         username: user,
+        twitchUserId: isValidTwitchId(event.user_id) ? event.user_id : null,
         lowTrustStatus: event.low_trust_status ?? null,
         types: Array.isArray(event.types) ? event.types : [],
         banEvasion: event.ban_evasion_evaluation ?? null,
@@ -614,10 +617,12 @@ export class EventSubManager {
 
     const channel = (event.broadcaster_user_login || '').toLowerCase();
     const performedBy = event.moderator_user_login || 'unknown';
+    const performedById: string | null = isValidTwitchId(event.moderator_user_id) ? event.moderator_user_id : null;
     const action: string = event.action;
 
     let logAction: string | null = null;
     let target: string | null = null;
+    let targetId: string | null = null;
     let message: string | null = null;
     let durationSeconds: number | null = null;
 
@@ -625,10 +630,12 @@ export class EventSubManager {
       case 'ban':
         logAction = 'BANNED';
         target = event.ban?.user_login || null;
+        targetId = event.ban?.user_id || null;
         break;
       case 'timeout':
         logAction = 'MUTED';
         target = event.timeout?.user_login || null;
+        targetId = event.timeout?.user_id || null;
         if (event.timeout?.expires_at) {
           durationSeconds = Math.max(0, Math.round((new Date(event.timeout.expires_at).getTime() - Date.now()) / 1000));
         }
@@ -636,14 +643,17 @@ export class EventSubManager {
       case 'unban':
         logAction = 'UNBANNED';
         target = event.unban?.user_login || null;
+        targetId = event.unban?.user_id || null;
         break;
       case 'untimeout':
         logAction = 'UNBANNED';
         target = event.untimeout?.user_login || null;
+        targetId = event.untimeout?.user_id || null;
         break;
       case 'delete':
         logAction = 'FLAGGED';
         target = event.delete?.user_login || null;
+        targetId = event.delete?.user_id || null;
         message = event.delete?.message_body || null;
         break;
       default:
@@ -651,6 +661,12 @@ export class EventSubManager {
     }
 
     if (!logAction || !target) return;
+    if (!isValidTwitchId(targetId)) targetId = null;
+
+    // Канонические идентичности: payload несёт стабильные ID — фиксируем
+    // текущие login модератора и цели (стадия A, см. utils/twitchIdentity.ts).
+    noteTwitchIdentity(performedById, performedBy, event.moderator_user_name);
+    noteTwitchIdentity(targetId, target);
 
     // Normalize performed_by to the site email when the moderator is a known
     // site user, so it joins with users.email everywhere (stats, logs display).
@@ -666,6 +682,7 @@ export class EventSubManager {
     const r = await logModerationAction({
       channel, username: target, action: logAction,
       performedBy: performedByStored, durationSeconds, message,
+      targetTwitchId: targetId, performedByTwitchId: performedById,
     });
     if (r === 'primary') {
       broadcast(this.wss, {

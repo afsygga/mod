@@ -4,6 +4,7 @@ import { db } from '../database/db';
 import { authenticate } from './authMiddleware';
 import { logger } from '../utils/logger';
 import { syncFollowerChannels } from '../twitch/followage';
+import { noteTwitchIdentity, isValidTwitchId } from '../utils/twitchIdentity';
 
 export const twitchOAuthRouter = Router();
 
@@ -205,11 +206,15 @@ twitchOAuthRouter.get('/callback', async (req: Request, res: Response) => {
     const oauthToken = `oauth:${accessToken}`;
     // BUG-08: require exactly one row updated — 0 means the account vanished
     // between exchange and write; treat as failure rather than silent success.
+    // twitch_id — стабильная идентичность (не меняется при смене ника),
+    // каноническая запись + алиас уходят в twitch_users (стадия A миграции).
+    noteTwitchIdentity(String(twitchUser.id || ''), twitchUser.login, twitchUser.display_name);
     const upd = await db.query(
-      `UPDATE users SET twitch_username=$1, twitch_oauth=$2, twitch_refresh=$3,
+      `UPDATE users SET twitch_username=$1, twitch_oauth=$2, twitch_refresh=$3, twitch_id=$5,
                         twitch_auth_status='active', twitch_last_validated=NOW()
        WHERE email=$4`,
-      [twitchUser.login, oauthToken, refreshToken, email]);
+      [twitchUser.login, oauthToken, refreshToken, email,
+       isValidTwitchId(String(twitchUser.id || '')) ? String(twitchUser.id) : null]);
     if (upd.rowCount !== 1) {
       logger.error(`Twitch OAuth: user row not updated (rowCount=${upd.rowCount}) for ${email}`);
       return res.redirect(`${frontendUrl}?twitch_error=account_not_found`);
@@ -334,6 +339,7 @@ async function followersCallback(req: Request, res: Response): Promise<void> {
     const twitchUser = ((await userRes.json()) as any).data?.[0];
     if (!twitchUser) { res.redirect(`${page}?error=no_user_data`); return; }
 
+    noteTwitchIdentity(String(twitchUser.id || ''), twitchUser.login, twitchUser.display_name);
     const up = await db.query(`
       INSERT INTO follower_tokens (twitch_login, twitch_id, access_token, refresh_token, auth_status, last_validated, updated_at)
       VALUES ($1, $2, $3, $4, 'active', NOW(), NOW())
@@ -422,6 +428,7 @@ twitchOAuthRouter.get('/broadcaster-callback', async (req: Request, res: Respons
     if (!twitchUser) return res.redirect(`${frontendUrl}/broadcaster?error=no_user_data`);
 
     // BUG-08: confirm the upsert actually wrote a row via RETURNING.
+    noteTwitchIdentity(String(twitchUser.id || ''), twitchUser.login, twitchUser.display_name);
     const up = await db.query(`
       INSERT INTO broadcaster_tokens (twitch_login, twitch_id, access_token, refresh_token, auth_status, last_validated, updated_at)
       VALUES ($1, $2, $3, $4, 'active', NOW(), NOW())

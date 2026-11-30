@@ -697,6 +697,36 @@ DO NOTHING — заданное админом значение, включая 
 - 401 от Helix → один рефреш + повтор; 403 → пара (канал, токен) удаляется,
   пробуется следующий токен. Ничего не «врёт»: без прав строки в клиенте нет.
 
+## 26. Миграция идентичности: username → Twitch ID (стадия A, dual-write)
+
+Twitch login изменяем, ID — нет; ключевание по username раскалывало человека
+на две сущности при смене ника (stint1x → l1vme). Идёт поэтапная миграция
+(спека: twitch-identity-normalization). **Сейчас внедрена ТОЛЬКО стадия A —
+сбор данных; чтение/агрегация всё ещё по username.**
+
+- `utils/twitchIdentity.ts` — канонический модуль: `noteTwitchIdentity(id,
+  login, display)` (fire-and-safe upsert в `twitch_users` + алиас в
+  `twitch_user_aliases`, дедуп в памяти для горячего пути IRC),
+  `resolveTwitchIdByLogin(login)` (ЛОКАЛЬНОЕ разрешение, без Helix; login,
+  известный двум ID — перезанятый ник — возвращает null, не угадываем).
+- ID-колонки (nullable, dual-write): `users.twitch_id`,
+  `messages.twitch_user_id`, `user_profiles.twitch_user_id`,
+  `moderation_logs.target_twitch_user_id` + `performed_by_twitch_id`,
+  `suspicious_users.twitch_user_id`. username-поля НЕ переписываются — это
+  login-at-event для аудита.
+- Точки захвата: IRC `handleMessage` (`userstate['user-id']`), EventSub
+  `channel.moderate` (ids модератора и цели из payload) и
+  `channel.suspicious_user.*` (`event.user_id`), OAuth-колбэки (user /
+  broadcaster / followers), `twitchMeta.backfillAvatars`. `logModerationAction`
+  дозаполняет отсутствующие ID локально (email → `users.twitch_id`, login →
+  resolve) — вызывающим передавать ID из payload, когда они есть.
+- One-time seed `twitch_identity_seed_v1`: began из `twitch_user_meta`,
+  `broadcaster_tokens`, `follower_tokens` (там ID уже хранились).
+- Инварианты: ID валидируется (`^\d{1,20}$`), никогда не сливаем записи по
+  похожести имён — только по равному ID; неоднозначность = null + legacy.
+- Следующие стадии (НЕ сделано): Helix-backfill исторических username,
+  переключение GROUP BY/dedup/кэшей на ID, стабильный ID в API/WS-контрактах.
+
 ## 23. Известные хвосты (сделано НЕ всё)
 
 Не считай это реализованным — осознанно отложено:

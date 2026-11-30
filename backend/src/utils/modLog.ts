@@ -1,5 +1,6 @@
 import { db } from '../database/db';
 import { logger } from './logger';
+import { resolveTwitchIdByLogin } from './twitchIdentity';
 
 const PUNITIVE = new Set(['MUTED', 'AUTO_MUTED', 'BANNED']);
 // Пул действий, которые пилят одного юзера в течение одного инцидента
@@ -7,11 +8,38 @@ const PILE_ON_WINDOW_SEC = 5;
 
 export interface ModLogEntry {
   channel: string;
-  username: string;       // target
+  username: string;       // target (login-at-event, остаётся для аудита/отображения)
   action: string;         // MUTED | AUTO_MUTED | BANNED | UNBANNED | FLAGGED
   performedBy: string;
   durationSeconds?: number | null;
   message?: string | null;
+  /** Стабильный Twitch ID цели (стадия A dual-write). EventSub передаёт из
+   *  payload; если не передан — резолвится локально по login (без Helix). */
+  targetTwitchId?: string | null;
+  /** Стабильный Twitch ID модератора (для site-действий — users.twitch_id). */
+  performedByTwitchId?: string | null;
+}
+
+/** Служебные значения performed_by, за которыми не стоит Twitch-аккаунт. */
+const SYNTHETIC_ACTORS = new Set(['AUTO', 'console', 'bulk', 'dashboard', 'unknown']);
+
+/** Дозаполнить отсутствующие Twitch ID локальными данными (не Helix). */
+async function resolveIds(e: ModLogEntry): Promise<void> {
+  if (!e.targetTwitchId) {
+    e.targetTwitchId = await resolveTwitchIdByLogin(e.username);
+  }
+  if (!e.performedByTwitchId && !SYNTHETIC_ACTORS.has(e.performedBy)) {
+    try {
+      if (e.performedBy.includes('@')) {
+        const { rows } = await db.query(
+          'SELECT twitch_id, twitch_username FROM users WHERE email=$1', [e.performedBy]);
+        e.performedByTwitchId = rows[0]?.twitch_id
+          || (rows[0]?.twitch_username ? await resolveTwitchIdByLogin(rows[0].twitch_username) : null);
+      } else {
+        e.performedByTwitchId = await resolveTwitchIdByLogin(e.performedBy);
+      }
+    } catch { /* ID — best effort, действие логируется в любом случае */ }
+  }
 }
 
 /**
@@ -31,9 +59,11 @@ export type ModLogResult = 'primary' | 'secondary' | 'skipped';
 async function insertRow(e: ModLogEntry, primaryId: number | null): Promise<number | null> {
   try {
     const { rows } = await db.query(
-      `INSERT INTO moderation_logs (channel_name, username, action, performed_by, duration_seconds, message, primary_id)
-       VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
-      [e.channel, e.username, e.action, e.performedBy, e.durationSeconds ?? null, e.message ?? null, primaryId]
+      `INSERT INTO moderation_logs (channel_name, username, action, performed_by, duration_seconds, message, primary_id,
+                                    target_twitch_user_id, performed_by_twitch_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`,
+      [e.channel, e.username, e.action, e.performedBy, e.durationSeconds ?? null, e.message ?? null, primaryId,
+       e.targetTwitchId ?? null, e.performedByTwitchId ?? null]
     );
     return rows[0]?.id ?? null;
   } catch (err: any) {
@@ -50,6 +80,7 @@ async function insertRow(e: ModLogEntry, primaryId: number | null): Promise<numb
 const SAME_MOD_DEDUP_WINDOW = '6 hours';
 
 export async function logModerationAction(e: ModLogEntry): Promise<ModLogResult> {
+  await resolveIds(e);
   if (e.action === 'MUTED' || e.action === 'AUTO_MUTED') {
     try {
       const { rows } = await db.query(
@@ -65,9 +96,12 @@ export async function logModerationAction(e: ModLogEntry): Promise<ModLogResult>
         // мут (без нового ряда, без инкремента mute_count) → нет дубликата.
         await db.query(
           `UPDATE moderation_logs
-           SET action=$2, duration_seconds=$3, message=$4, created_at=NOW()
+           SET action=$2, duration_seconds=$3, message=$4, created_at=NOW(),
+               target_twitch_user_id=COALESCE($5, target_twitch_user_id),
+               performed_by_twitch_id=COALESCE($6, performed_by_twitch_id)
            WHERE id=$1`,
-          [rows[0].id, e.action, e.durationSeconds ?? null, e.message ?? null]
+          [rows[0].id, e.action, e.durationSeconds ?? null, e.message ?? null,
+           e.targetTwitchId ?? null, e.performedByTwitchId ?? null]
         );
         return 'skipped';
       }

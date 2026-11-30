@@ -7,6 +7,7 @@ import { logger } from '../utils/logger';
 import { TelegramBot } from '../telegram/TelegramBot';
 import { refreshUserToken, refreshBroadcasterToken, getAppToken, validateAccessToken } from './twitchToken';
 import { logModerationAction } from '../utils/modLog';
+import { noteTwitchIdentity, isValidTwitchId } from '../utils/twitchIdentity';
 import { getSuspicionSignal, getSuspicionRecord } from '../utils/suspicion';
 import {
   recordChatReceived, recordChatAccepted, recordChatDropped, recordChatError,
@@ -227,6 +228,8 @@ export class TwitchManager {
     if (self) { recordChatDropped('self'); return; }
     const channelName = channelRaw.replace('#', '');
     const username = userstate['display-name'] || userstate.username || 'unknown';
+    // Стабильная идентичность: login изменяем, user-id — нет (стадия A, dual-write)
+    const twitchUserId = isValidTwitchId(userstate['user-id']) ? (userstate['user-id'] as string) : null;
     const role = this.getRole(userstate);
 
     const state = this.channels.get(channelName);
@@ -379,18 +382,21 @@ export class TwitchManager {
       }
     }
 
+    noteTwitchIdentity(twitchUserId, userstate.username, userstate['display-name']);
+
     db.query(
-      'INSERT INTO messages (channel_name, username, message, spam_score, reasons, role) VALUES ($1,$2,$3,$4,$5,$6)',
-      [channelName, username, message, analysis.score, analysis.reasons, role]
+      'INSERT INTO messages (channel_name, username, message, spam_score, reasons, role, twitch_user_id) VALUES ($1,$2,$3,$4,$5,$6,$7)',
+      [channelName, username, message, analysis.score, analysis.reasons, role, twitchUserId]
     ).catch(() => {});
 
     db.query(
-      `INSERT INTO user_profiles (username, channel_name, message_count, spam_score, last_seen)
-       VALUES ($1,$2,1,$3,NOW())
+      `INSERT INTO user_profiles (username, channel_name, message_count, spam_score, last_seen, twitch_user_id)
+       VALUES ($1,$2,1,$3,NOW(),$4)
        ON CONFLICT (username, channel_name) DO UPDATE
        SET message_count = user_profiles.message_count + 1,
-           spam_score = $3, last_seen = NOW()`,
-      [username, channelName, analysis.score]
+           spam_score = $3, last_seen = NOW(),
+           twitch_user_id = COALESCE($4, user_profiles.twitch_user_id)`,
+      [username, channelName, analysis.score, twitchUserId]
     ).catch(() => {});
   }
 
