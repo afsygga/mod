@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import fs from 'fs';
 import { db } from '../database/db';
+import { cached } from '../utils/cache';
 import { framesDir } from '../preview/sheets';
 import {
   STEP_LADDER, CELL_W, CELL_H, GRID_COLS, GRID_ROWS, SHEET_CELLS,
@@ -44,7 +45,9 @@ streamsRouter.get('/category-stats', async (req: Request, res: Response) => {
   try {
     const days = Math.min(Math.max(parseInt((req.query.days as string) || '30'), 1), 365);
     const channel = (req.query.channel as string) || null;
-    const { rows } = await db.query(`
+    // Тяжёлый агрегат (сегменты × messages × logs), одинаков для всех
+    // авторизованных → cache-aside 45с (см. utils/cache.ts).
+    const rows = await cached('category_stats', `${days}:${channel || ''}`, 45, async () => (await db.query(`
       WITH segbound AS (
         SELECT
           g.channel_name,
@@ -98,7 +101,7 @@ streamsRouter.get('/category-stats', async (req: Request, res: Response) => {
       LEFT JOIN msg mg ON mg.game = a.game
       LEFT JOIN mod md ON md.game = a.game
       ORDER BY a.airtime_sec DESC NULLS LAST
-    `, [days, channel]);
+    `, [days, channel])).rows);
     res.json(rows);
   } catch (err) {
     res.status(500).json({ error: 'category stats failed' });
@@ -109,7 +112,8 @@ streamsRouter.get('/category-stats', async (req: Request, res: Response) => {
 streamsRouter.get('/heatmap', async (req: Request, res: Response) => {
   try {
     const channel = (req.query.channel as string) || null;
-    const { rows } = await db.query(`
+    // 112 дней messages — меняется раз в день, кеш 5 минут более чем свеж.
+    const rows = await cached('heatmap', channel || '', 300, async () => (await db.query(`
       SELECT
         date_trunc('day', created_at)::date AS day,
         COUNT(*)::int AS count
@@ -117,7 +121,7 @@ streamsRouter.get('/heatmap', async (req: Request, res: Response) => {
       WHERE created_at > NOW() - INTERVAL '112 days'
         AND ($1::text IS NULL OR channel_name = $1)
       GROUP BY day ORDER BY day
-    `, [channel]);
+    `, [channel])).rows);
     res.json(rows);
   } catch (err) {
     res.status(500).json({ error: 'heatmap failed' });
@@ -128,7 +132,7 @@ streamsRouter.get('/heatmap', async (req: Request, res: Response) => {
 streamsRouter.get('/hourly-heatmap', async (req: Request, res: Response) => {
   try {
     const channel = (req.query.channel as string) || null;
-    const { rows } = await db.query(`
+    const rows = await cached('hourly_heatmap', channel || '', 300, async () => (await db.query(`
       SELECT
         EXTRACT(DOW FROM created_at AT TIME ZONE 'Europe/Moscow')::int AS dow,
         EXTRACT(HOUR FROM created_at AT TIME ZONE 'Europe/Moscow')::int AS hour,
@@ -137,7 +141,7 @@ streamsRouter.get('/hourly-heatmap', async (req: Request, res: Response) => {
       WHERE created_at > NOW() - INTERVAL '30 days'
         AND ($1::text IS NULL OR channel_name = $1)
       GROUP BY dow, hour
-    `, [channel]);
+    `, [channel])).rows);
     res.json(rows);
   } catch (err) {
     res.status(500).json({ error: 'hourly heatmap failed' });

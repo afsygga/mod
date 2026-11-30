@@ -173,6 +173,7 @@ npm run build             # tsc && vite build
 | `VITE_API_URL` (`https://afsyg.gay/backend`), `VITE_WS_URL` (`wss://afsyg.gay/ws`) | Build-time для фронта |
 | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | Уведомления (опционально) |
 | `STEAM_API_KEY` | Steam → категория (§22). Без него синхронизация просто спит, остальное работает |
+| `REDIS_URL` | Response-кеш тяжёлых GET (§27). Пусто = кеш выключен, всё ходит в Postgres напрямую |
 | `PREVIEW_PIPELINE_ENABLED` / `PREVIEW_STORAGE_DIR` | Scrub-preview стрима (§24). Дефолт выкл; том `preview_data` под кадры |
 
 ---
@@ -726,6 +727,26 @@ Twitch login изменяем, ID — нет; ключевание по username
   похожести имён — только по равному ID; неоднозначность = null + legacy.
 - Следующие стадии (НЕ сделано): Helix-backfill исторических username,
   переключение GROUP BY/dedup/кэшей на ID, стабильный ID в API/WS-контрактах.
+
+## 27. Redis response cache (`utils/cache.ts`)
+
+Cache-aside для ТЯЖЁЛЫХ read-агрегатов, НЕ прозрачный middleware. Redis
+необязателен: без `REDIS_URL` / при недоступности — считаем промахом и идём в
+Postgres, старт/readiness не ждут Redis никогда. GET ограничен 150мс, SET —
+fire-and-forget, TTL с джиттером ±20%, per-key singleflight в процессе.
+
+Правила (НЕ нарушать):
+- Auth проверяется ДО кеша (middleware роутера) — кешируются только ответы,
+  одинаковые для всех авторизованных. **Ничего персонального** (`/api/settings`
+  с `mute_reason`, профили юзера с правами и т.п.) в общий кеш не класть.
+- Не кешировать mutation/side-effect пути, OAuth, `/health|/ready|/metrics`.
+- Ключ = все параметры, влияющие на результат; имя кеша — фиксированный enum
+  (идёт в метрику `afsyg_cache_requests_total{cache,result}`;
+  result ∈ hit|miss|error|skip, skip = Redis не настроен/лежит).
+
+Обёрнуто: `category_stats` 45с, `heatmap`/`hourly_heatmap` 300с, `mod_stats`
+30с, `mod_profile` 30с, `admin_stats` 60с. Инвалидация — только TTL
+(окна короткие, данные append-only).
 
 ## 23. Известные хвосты (сделано НЕ всё)
 

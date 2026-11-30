@@ -42,6 +42,7 @@ const steamChanges    = C('afsyg_steam_category_changes_total', 'Twitch category
 const suspicionEvents = C('afsyg_suspicious_user_events_total', 'Twitch suspicious-user EventSub notifications', ['source']);
 const suspicionBonus  = C('afsyg_suspicion_score_bonus_applied_total', 'Messages whose spam score was raised by the Twitch suspicion signal');
 const previewSheets   = C('afsyg_preview_sheets_total', 'Scrub-preview sprite sheets written', ['result']);
+const cacheRequests   = C('afsyg_cache_requests_total', 'Redis response-cache lookups', ['cache', 'result']);
 const previewErrors   = C('afsyg_preview_ingest_errors_total', 'Scrub-preview ingest errors', ['stage']);
 const previewWorkers  = G('afsyg_preview_workers_active', 'Active scrub-preview ffmpeg ingest workers');
 
@@ -154,6 +155,9 @@ export const recordWsClose = () => wsConnections.labels('closed').inc();
 export const recordUnhandled = (kind: 'unhandled_rejection' | 'uncaught_exception') => processErrors.labels(kind).inc();
 export const recordDbPoolError = () => dbPoolErrors.inc();
 export const recordSteamApi = (result: 'success' | 'error') => steamApi.labels(result).inc();
+// 'skip' = Redis не настроен/недоступен — пошли сразу в БД (это не ошибка).
+export const recordCacheRequest = (cache: string, result: 'hit' | 'miss' | 'error' | 'skip') =>
+  cacheRequests.labels(cache, result).inc();
 export const recordSteamCategoryChange = (result: 'success' | 'failed') => steamChanges.labels(result).inc();
 export function setSteamLinks(enabled: number, disabled: number): void {
   steamLinks.labels('enabled').set(enabled);

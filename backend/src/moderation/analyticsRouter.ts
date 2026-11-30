@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { db } from '../database/db';
 import { backfillAvatars, fetchChannelModerators } from '../utils/twitchMeta';
+import { cached } from '../utils/cache';
 
 // Analytics endpoints available to any authenticated user (mounted with
 // `authenticate` only in index.ts). Mirrors the admin analytics handlers.
@@ -148,7 +149,9 @@ analyticsRouter.get('/stats/moderators', async (req: Request, res: Response) => 
     // performed_by is a site email (site actions) or a Twitch login (EventSub).
     // Group by the RESOLVED twitch login so the same person logged under both an
     // email and a Twitch login is merged into one row (no duplicates).
-    const { rows } = await db.query(`
+    // Агрегат одинаков для всех авторизованных → cache-aside 30с.
+    const rows = await cached('mod_stats', `${channel || ''}:${from || ''}:${to || ''}`, 30, async () => {
+      const { rows: agg } = await db.query(`
       SELECT
         LOWER(COALESCE(u.twitch_username, ml.performed_by)) AS twitch_username,
         MAX(u.name) AS display_name,
@@ -167,19 +170,21 @@ analyticsRouter.get('/stats/moderators', async (req: Request, res: Response) => 
       GROUP BY LOWER(COALESCE(u.twitch_username, ml.performed_by))
       ORDER BY total DESC
       LIMIT 50
-    `, params);
-    // Backfill avatars missing from the cache
-    const noAvatar = rows.filter((r: any) => !r.twitch_avatar).map((r: any) => r.twitch_username);
-    if (noAvatar.length > 0) {
-      const filled = await backfillAvatars(noAvatar);
-      for (const r of rows) {
-        const f = filled[r.twitch_username];
-        if (f) {
-          if (!r.twitch_avatar) r.twitch_avatar = f.avatar;
-          if (!r.twitch_display_name) r.twitch_display_name = f.display_name;
+      `, params);
+      // Backfill avatars missing from the cache
+      const noAvatar = agg.filter((r: any) => !r.twitch_avatar).map((r: any) => r.twitch_username);
+      if (noAvatar.length > 0) {
+        const filled = await backfillAvatars(noAvatar);
+        for (const r of agg) {
+          const f = filled[r.twitch_username];
+          if (f) {
+            if (!r.twitch_avatar) r.twitch_avatar = f.avatar;
+            if (!r.twitch_display_name) r.twitch_display_name = f.display_name;
+          }
         }
       }
-    }
+      return agg;
+    });
     res.json(rows);
   } catch (err) {
     res.status(500).json({ error: 'moderator stats failed' });
@@ -339,6 +344,11 @@ analyticsRouter.get('/moderators/:username/profile', async (req: Request, res: R
     // whose twitch_username is that login.
     const actorClause = `(ml.performed_by=$1 OR ml.performed_by IN (SELECT email FROM users WHERE LOWER(twitch_username)=LOWER($1)))`;
 
+    const payload = await cached(
+      'mod_profile',
+      `${username.toLowerCase()}:${channel || ''}:${actionsLimit}:${actionsOffset}`,
+      30,
+      async () => {
     const [actionBreakdown, dailyActivity, recentActions, avgRespRow, metaRow, dailyMsgRow] = await Promise.all([
       db.query(`
         SELECT action, COUNT(*)::int AS c FROM moderation_logs ml
@@ -399,7 +409,7 @@ analyticsRouter.get('/moderators/:username/profile', async (req: Request, res: R
       `, [channel]) : Promise.resolve({ rows: [] as any[] }),
     ]);
 
-    res.json({
+    return {
       action_breakdown: actionBreakdown.rows,
       daily_activity: dailyActivity.rows,
       recent_actions: recentActions.rows,
@@ -407,7 +417,10 @@ analyticsRouter.get('/moderators/:username/profile', async (req: Request, res: R
       profile_image_url: metaRow.rows[0]?.profile_image_url || null,
       display_name: metaRow.rows[0]?.display_name || null,
       daily_messages: dailyMsgRow.rows,
-    });
+    };
+      }
+    );
+    res.json(payload);
   } catch (err) {
     res.status(500).json({ error: 'moderator profile failed' });
   }

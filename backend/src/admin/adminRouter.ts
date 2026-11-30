@@ -5,6 +5,7 @@ import { getOnlineUsers } from '../websocket/wsHandler';
 import { recordAudit } from '../utils/audit';
 import { backfillAvatars, fetchChannelModerators } from '../utils/twitchMeta';
 import { recentIssues } from '../utils/logger';
+import { cached } from '../utils/cache';
 
 export const adminRouter = Router();
 
@@ -248,6 +249,9 @@ adminRouter.get('/logs', async (req: Request, res: Response) => {
 // ============================================================================
 adminRouter.get('/stats', async (_req: Request, res: Response) => {
   try {
+    // Полные COUNT(*) по messages/moderation_logs — самые дорогие запросы
+    // админки; обзорная вкладка переживёт минуту несвежести.
+    const payload = await cached('admin_stats', 'all', 60, async () => {
     const [users, whitelist, channels, messages, logs, mutes24h, msg24h, topUsers, topChannels, actionsBreakdown] = await Promise.all([
       db.query('SELECT COUNT(*)::int AS c, COUNT(*) FILTER (WHERE enabled=true)::int AS active, COUNT(*) FILTER (WHERE role=\'admin\')::int AS admins FROM users'),
       db.query('SELECT COUNT(*)::int AS c FROM whitelist'),
@@ -265,7 +269,7 @@ adminRouter.get('/stats', async (_req: Request, res: Response) => {
       db.query(`SELECT action, COUNT(*)::int AS c FROM moderation_logs GROUP BY action ORDER BY c DESC`),
     ]);
 
-    res.json({
+    return {
       users: users.rows[0],
       whitelist_count: whitelist.rows[0].c,
       channels: channels.rows[0],
@@ -276,7 +280,9 @@ adminRouter.get('/stats', async (_req: Request, res: Response) => {
       top_users: topUsers.rows,
       top_channels: topChannels.rows,
       actions: actionsBreakdown.rows,
+    };
     });
+    res.json(payload);
   } catch (err) {
     res.status(500).json({ error: 'stats failed' });
   }
