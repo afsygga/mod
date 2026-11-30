@@ -25,6 +25,7 @@ import { settingsRouter } from './channels/settingsRouter';
 import { logsRouter } from './moderation/logsRouter';
 import { streamsRouter } from './moderation/streamsRouter';
 import { analyticsRouter } from './moderation/analyticsRouter';
+import { predlogaRouter } from './predloga/predlogaRouter';
 import { authRouter } from './auth/authRouter';
 import { twitchCredsRouter } from './auth/twitchCredsRouter';
 import { twitchOAuthRouter } from './auth/twitchOAuthRouter';
@@ -135,6 +136,8 @@ app.use('/api/settings', authenticate, settingsRouter);
 app.use('/api/logs', authenticate, logsRouter);
 app.use('/api/streams', authenticate, streamsRouter);
 app.use('/api/analytics', authenticate, analyticsRouter);
+// Предложка — совместные заметки (/predloga на фронте)
+app.use('/api/predloga', authenticate, predlogaRouter);
 
 wsHandler(wss);
 
@@ -492,6 +495,32 @@ async function runMigrations() {
       await db.query("INSERT INTO settings (key, value) VALUES ('merge_welluvme_email_l1vme_2026_09_04','done') ON CONFLICT (key) DO NOTHING");
       logger.info(`One-time mod email merge (welluvme-linked) → l1vme: ${moved.rowCount} rows moved`);
     }
+    // Предложка (/predloga): совместные заметки + история правок.
+    await db.query(`
+      CREATE TABLE IF NOT EXISTS predloga_notes (
+        id SERIAL PRIMARY KEY,
+        text TEXT NOT NULL DEFAULT '',
+        position DOUBLE PRECISION NOT NULL DEFAULT 0,
+        created_by VARCHAR(255),
+        updated_by VARCHAR(255),
+        created_at TIMESTAMPTZ DEFAULT NOW(),
+        updated_at TIMESTAMPTZ DEFAULT NOW(),
+        deleted_at TIMESTAMPTZ
+      )
+    `);
+    await db.query(`
+      CREATE TABLE IF NOT EXISTS predloga_history (
+        id SERIAL PRIMARY KEY,
+        note_id INTEGER,
+        action VARCHAR(16) NOT NULL,
+        old_text TEXT,
+        new_text TEXT,
+        by_email VARCHAR(255),
+        by_name VARCHAR(255),
+        created_at TIMESTAMPTZ DEFAULT NOW()
+      )
+    `);
+    await db.query(`CREATE INDEX IF NOT EXISTS idx_predloga_history_created ON predloga_history (created_at DESC)`);
     // (Исторический one-time TRUNCATE stream_sessions/messages удалён отсюда:
     // деструктивным операциям не место в bootstrap — аудит BE-06/OPS-01. Флаг
     // reset_streams_2026_07_01 на проде остаётся выставленным, он больше не
