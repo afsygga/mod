@@ -451,13 +451,17 @@ export class TwitchManager {
 
     // First-time join
     const channelSettings = { ...this.globalSettings };
+    // Сохранённый тумблер automod канала (аудит BE-04): раньше state всегда
+    // стартовал autoMod:true, и выключенный в БД automod «включался» рестартом.
+    let autoModFromDb = true;
     try {
       const { rows } = await db.query(
-        'SELECT trigger_after_n FROM channels WHERE name=$1', [channelName]
+        'SELECT trigger_after_n, auto_mod FROM channels WHERE name=$1', [channelName]
       );
       if (rows.length > 0 && rows[0].trigger_after_n) {
         channelSettings.triggerAfterN = rows[0].trigger_after_n;
       }
+      if (rows.length > 0) autoModFromDb = rows[0].auto_mod !== false;
       const wl = await db.query('SELECT phrase FROM channel_whitelist WHERE channel_name=$1', [channelName]);
       channelSettings.whitelistPhrases = wl.rows.map((r: any) => r.phrase);
       const bl = await db.query('SELECT phrase FROM channel_blocklist WHERE channel_name=$1', [channelName]);
@@ -471,7 +475,7 @@ export class TwitchManager {
       name: channelName,
       primaryEmail: primary,
       ownerEmail: primary, // legacy alias
-      engine, status: 'connecting', autoMod: true,
+      engine, status: 'connecting', autoMod: autoModFromDb,
     };
     this.channels.set(channelName, state);
 
@@ -670,6 +674,13 @@ export class TwitchManager {
    * него `message` для ответа в чат, Steam-синхронизация — `ok`, чтобы понять,
    * применилась ли смена, и не двигать своё «последнее состояние» при провале.
    */
+  /** PATCH /channels/:name/automod меняет БД — сюда же обновляем runtime,
+   *  иначе до рестарта решения принимает старое значение (аудит BE-04). */
+  setChannelAutoMod(channelName: string, enabled: boolean): void {
+    const st = this.channels.get(channelName.toLowerCase());
+    if (st) st.autoMod = !!enabled;
+  }
+
   async setGame(
     channelName: string, gameName: string, ownerEmail: string | null
   ): Promise<{ ok: boolean; message: string; category?: string }> {

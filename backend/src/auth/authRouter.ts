@@ -23,9 +23,14 @@ authRouter.post('/google', async (req: Request, res: Response) => {
     if (!tiRes.ok) return res.status(401).json({ error: 'invalid token' });
     const ti = await tiRes.json() as any;
 
-    // Verify audience
+    // Verify audience — fail-closed (аудит SEC-04): без настроенного client ID
+    // проверять aud не с чем, значит логин не принимаем вовсе, а не пропускаем.
     const expectedClientId = process.env.GOOGLE_CLIENT_ID;
-    if (expectedClientId && ti.aud !== expectedClientId) {
+    if (!expectedClientId) {
+      logger.error('Google login rejected: GOOGLE_CLIENT_ID not configured');
+      return res.status(500).json({ error: 'login not configured' });
+    }
+    if (ti.aud !== expectedClientId) {
       return res.status(401).json({ error: 'token audience mismatch' });
     }
 

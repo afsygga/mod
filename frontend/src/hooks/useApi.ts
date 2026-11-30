@@ -9,34 +9,32 @@ function withAuth(init: RequestInit = {}): RequestInit {
   return { ...init, headers };
 }
 
+// Единая обработка ответа: 401 чистит токен для ЛЮБОГО метода, не только GET
+// (аудит FE-03 — иначе после протухшей сессии мутации вечно кидали ошибку,
+// а UI оставался «авторизованным»).
+async function handle<T>(res: Response): Promise<T> {
+  if (res.status === 401) {
+    localStorage.removeItem(TOKEN_KEY);
+    throw new Error('unauthorized');
+  }
+  if (!res.ok) throw new Error(await res.text());
+  return res.json();
+}
+
 export const api = {
   async get<T>(path: string): Promise<T> {
-    const res = await fetch(`${BASE}${path}`, withAuth());
-    if (res.status === 401) {
-      localStorage.removeItem(TOKEN_KEY);
-      throw new Error('unauthorized');
-    }
-    if (!res.ok) throw new Error(await res.text());
-    return res.json();
+    return handle<T>(await fetch(`${BASE}${path}`, withAuth()));
   },
   async post<T>(path: string, body: object): Promise<T> {
-    const res = await fetch(`${BASE}${path}`, withAuth({ method: 'POST', body: JSON.stringify(body) }));
-    if (!res.ok) throw new Error(await res.text());
-    return res.json();
+    return handle<T>(await fetch(`${BASE}${path}`, withAuth({ method: 'POST', body: JSON.stringify(body) })));
   },
   async put<T>(path: string, body: object): Promise<T> {
-    const res = await fetch(`${BASE}${path}`, withAuth({ method: 'PUT', body: JSON.stringify(body) }));
-    if (!res.ok) throw new Error(await res.text());
-    return res.json();
+    return handle<T>(await fetch(`${BASE}${path}`, withAuth({ method: 'PUT', body: JSON.stringify(body) })));
   },
   async delete<T>(path: string): Promise<T> {
-    const res = await fetch(`${BASE}${path}`, withAuth({ method: 'DELETE' }));
-    if (!res.ok) throw new Error(await res.text());
-    return res.json();
+    return handle<T>(await fetch(`${BASE}${path}`, withAuth({ method: 'DELETE' })));
   },
   async patch<T>(path: string, body: object): Promise<T> {
-    const res = await fetch(`${BASE}${path}`, withAuth({ method: 'PATCH', body: JSON.stringify(body) }));
-    if (!res.ok) throw new Error(await res.text());
-    return res.json();
+    return handle<T>(await fetch(`${BASE}${path}`, withAuth({ method: 'PATCH', body: JSON.stringify(body) })));
   },
 };

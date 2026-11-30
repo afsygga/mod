@@ -108,6 +108,9 @@ channelRouter.patch('/:name/automod', async (req: Request, res: Response) => {
   const { enabled } = req.body;
   try {
     await db.query('UPDATE channels SET auto_mod=$1, updated_at=NOW() WHERE name=$2', [enabled, name]);
+    // БД и runtime-state должны меняться вместе (аудит BE-04/ARC-03).
+    const tm: any = (global as any).twitchManager;
+    tm?.setChannelAutoMod?.(name, !!enabled);
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ error: 'Internal server error' });

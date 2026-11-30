@@ -2359,10 +2359,11 @@ export function Analytics({ initialSection, streamEventTick }: { initialSection?
     const loadStreams = () =>
       api.get<StreamSession[]>('/api/streams').catch(() => [] as StreamSession[]);
 
-    const sync = () =>
-      api.post<any>('/api/admin/streams/sync', {})
-        .then(() => loadStreams()).then(setStreams)
-        .catch(() => {});
+    // Раньше тут был POST /api/admin/streams/sync — admin-only эндпоинт,
+    // который у обычного юзера молча давал 403 (аудит FE-10). Синхронизацию
+    // стримов и так делает бэкенд-поллер раз в 60с + EventSub; вкладке
+    // достаточно перечитывать готовый список.
+    const sync = () => loadStreams().then(setStreams);
 
     Promise.all([
       api.get<{ name: string }[]>('/api/channels').catch(() => [] as { name: string }[]),

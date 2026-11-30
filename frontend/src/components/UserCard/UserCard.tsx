@@ -123,7 +123,8 @@ export function UserCard({ username, channel, color, messages, detectThreshold, 
   const handleUnban = async () => {
     setLoading(true);
     try {
-      await api.post('/api/moderation/mute', { channel, username, duration: 1 });
+      // Именно /unban: «мут на 1с» не снимает перманентный бан (аудит FE-07)
+      await api.post('/api/moderation/unban', { channel, username });
       onAction();
       onClose();
     } catch (err) { console.error(err); }

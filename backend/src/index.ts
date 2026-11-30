@@ -492,18 +492,16 @@ async function runMigrations() {
       await db.query("INSERT INTO settings (key, value) VALUES ('merge_welluvme_email_l1vme_2026_09_04','done') ON CONFLICT (key) DO NOTHING");
       logger.info(`One-time mod email merge (welluvme-linked) → l1vme: ${moved.rowCount} rows moved`);
     }
-    // One-time clean slate: wipe old stream history + chat messages so backend
-    // tracking starts fresh from 2026-07-01. Guarded by a flag so it runs once.
-    const { rows: resetFlag } = await db.query("SELECT 1 FROM settings WHERE key='reset_streams_2026_07_01'");
-    if (resetFlag.length === 0) {
-      await db.query('TRUNCATE stream_sessions RESTART IDENTITY');
-      await db.query('TRUNCATE messages RESTART IDENTITY');
-      await db.query("INSERT INTO settings (key, value) VALUES ('reset_streams_2026_07_01','done') ON CONFLICT (key) DO NOTHING");
-      logger.info('One-time stream/messages reset applied');
-    }
+    // (Исторический one-time TRUNCATE stream_sessions/messages удалён отсюда:
+    // деструктивным операциям не место в bootstrap — аудит BE-06/OPS-01. Флаг
+    // reset_streams_2026_07_01 на проде остаётся выставленным, он больше не
+    // проверяется. Подобные чистки — только отдельной операторской процедурой.)
     logger.info('Migrations applied');
   } catch (err) {
+    // Fail-closed (аудит BE-05/OPS-02): неполная схема хуже отсутствия
+    // сервиса — вызывающий обязан не поднимать readiness и завершить процесс.
     logger.error('Migration failed', err);
+    throw err;
   }
 }
 
@@ -589,7 +587,24 @@ async function start() {
     await db.connect();
     logger.info('Database connected');
 
-    await runMigrations();
+    // Известные дефолтные секреты не должны доживать до прода (аудит SEC-05):
+    // с ними подпись сессий и OAuth state предсказуемы.
+    if (process.env.NODE_ENV === 'production') {
+      const jwt = process.env.JWT_SECRET || '';
+      if (jwt.length < 16 || jwt === 'change_me_in_production') {
+        logger.error('FATAL: JWT_SECRET is missing/short/default — refusing to start in production');
+        process.exit(1);
+      }
+    }
+
+    try {
+      await runMigrations();
+    } catch (err) {
+      // Схема неполная — не поднимаем readiness и не принимаем трафик;
+      // restart-политика контейнера отретраит старт.
+      logger.error('FATAL: migrations failed — exiting instead of serving with partial schema', err);
+      process.exit(1);
+    }
     await bootstrapAdmin();
     // Кэш меток подозрительности — читается на каждом сообщении, поэтому
     // поднимается в память до старта IRC.
