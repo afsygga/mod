@@ -107,8 +107,12 @@ ON CONFLICT (key) DO NOTHING;
 CREATE INDEX IF NOT EXISTS idx_messages_channel ON messages(channel_name);
 CREATE INDEX IF NOT EXISTS idx_messages_username ON messages(username);
 CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at);
+CREATE INDEX IF NOT EXISTS idx_messages_chan_user_time ON messages (channel_name, LOWER(username), created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_channel_time ON messages (channel_name, created_at);
 CREATE INDEX IF NOT EXISTS idx_logs_channel ON moderation_logs(channel_name);
 CREATE INDEX IF NOT EXISTS idx_logs_created ON moderation_logs(created_at);
+CREATE INDEX IF NOT EXISTS idx_logs_performer_time ON moderation_logs (performed_by, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_logs_channel_time ON moderation_logs (channel_name, created_at);
 CREATE INDEX IF NOT EXISTS idx_channels_owner ON channels(owner_email);
 CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
 

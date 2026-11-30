@@ -366,6 +366,16 @@ async function runMigrations() {
       )
     `);
     await db.query(`CREATE INDEX IF NOT EXISTS idx_suspicious_updated ON suspicious_users(updated_at DESC)`);
+    // Составные индексы под тяжёлую аналитику (профиль модератора таймаутил на
+    // 30с+: LATERAL-поиск последнего сообщения юзера шёл по LOWER(username),
+    // который сырой idx_messages_username не покрывает — миллионы строк на мут).
+    // Строятся на старте ДО подключения IRC/менеджеров, писателей в БД ещё нет,
+    // поэтому обычный (блокирующий) CREATE INDEX безопасен.
+    await db.query(`CREATE INDEX IF NOT EXISTS idx_messages_chan_user_time ON messages (channel_name, LOWER(username), created_at DESC)`);
+    await db.query(`CREATE INDEX IF NOT EXISTS idx_messages_channel_time ON messages (channel_name, created_at)`);
+    await db.query(`CREATE INDEX IF NOT EXISTS idx_logs_performer_time ON moderation_logs (performed_by, created_at DESC)`);
+    await db.query(`CREATE INDEX IF NOT EXISTS idx_logs_channel_time ON moderation_logs (channel_name, created_at)`);
+    await db.query(`CREATE INDEX IF NOT EXISTS idx_game_changes_changed ON stream_game_changes (changed_at)`);
     // Steam → Twitch: привязка канала к Steam-аккаунту стримера.
     // last_game — последнее, что видели в Steam; смена этого значения и есть
     // триггер смены категории (не периодическая простановка, см. steam/SteamSync).

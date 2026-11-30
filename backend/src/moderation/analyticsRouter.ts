@@ -363,7 +363,11 @@ analyticsRouter.get('/moderators/:username/profile', async (req: Request, res: R
         WHERE ${actorClause} AND ($2::text IS NULL OR channel_name=$2)
         ORDER BY created_at DESC LIMIT $3 OFFSET $4
       `, [username, channel, actionsLimit, actionsOffset]),
-      // Real mute reaction time: seconds from the muted user's last message to the mute
+      // Real mute reaction time: seconds from the muted user's last message to
+      // the mute. Bounded on both sides: mutes — last 30 days (avg over all
+      // history is meaningless and was the main cost), messages — a 10-minute
+      // window before the mute (the outer filter discarded older ones anyway,
+      // but inside the LATERAL it turns the scan into a tight index range).
       db.query(`
         SELECT ROUND(AVG(EXTRACT(EPOCH FROM (ml.created_at - m.msg_time)))::numeric, 1) AS avg_response_sec
         FROM moderation_logs ml
@@ -371,10 +375,12 @@ analyticsRouter.get('/moderators/:username/profile', async (req: Request, res: R
           SELECT created_at AS msg_time FROM messages
           WHERE channel_name = ml.channel_name AND LOWER(username) = LOWER(ml.username)
             AND created_at <= ml.created_at
+            AND created_at > ml.created_at - INTERVAL '10 minutes'
           ORDER BY created_at DESC LIMIT 1
         ) m ON true
         WHERE ${actorClause} AND ml.action IN ('MUTED','AUTO_MUTED')
           AND ($2::text IS NULL OR ml.channel_name=$2)
+          AND ml.created_at > NOW() - INTERVAL '30 days'
           AND ml.created_at - m.msg_time < INTERVAL '10 minutes'
       `, [username, channel]),
       db.query(`
